@@ -16,7 +16,7 @@
 # .NOTES
 #    Name: win-dumpconfigurator.ps1
 #    Author: Microsoft CSS
-#    Version: 1.1
+#    Version: 1.2
 #    Created: 2021-Mar-1
 # 
 # .EXAMPLE
@@ -56,9 +56,31 @@ if (!$CrashDumpEnabledData)
     exit 
 }
 
+# Map dump type to human-readable registry description
+$dumpTypeMap = @{
+    "mini"      = "Small Memory Dump (CrashDumpEnabled=3)"
+    "kernel"    = "Kernel Memory Dump (CrashDumpEnabled=2)"
+    "full"      = "Complete Memory Dump (CrashDumpEnabled=1)"
+    "automatic" = "Automatic Memory Dump (CrashDumpEnabled=7)"
+    "active"    = "Active Memory Dump (CrashDumpEnabled=1+FilterPages)"
+}
+
+# Log the current configuration before changes
+$currentDumpTypeDesc = switch ($CrashDumpEnabledData) {
+    0 { "None (0)" }
+    1 { "Complete/Full (1)" }
+    2 { "Kernel (2)" }
+    3 { "Small/Mini (3)" }
+    7 { "Automatic (7)" }
+    default { "Unknown ($CrashDumpEnabledData)" }
+}
+Log-Output "Current dump configuration: $currentDumpTypeDesc"
+Log-Output "Requested dump type: $DumpType ($($dumpTypeMap[$DumpType]))"
+
 if ($DumpFileLenth -gt 0) 
 {    
     Set-ItemProperty -Path $CrashCtrlPath -Name DumpFile -Value $DumpFile
+    Log-Output "DumpFile path set to: $DumpFile"
 }
 
 if ($DDFileLength -gt 0) 
@@ -68,11 +90,13 @@ if ($DDFileLength -gt 0)
         if ([bool]((Get-itemproperty -Path "HKLM:\SYSTEM\CurrentControlSet\Control\CrashControl").DedicatedDumpFile)) 
         {
             Remove-ItemProperty -Path $CrashCtrlPath -Name DedicatedDumpFile
+            Log-Output "DedicatedDumpFile registry value removed."
         }
 
     }else
     {
         Set-ItemProperty -Path $CrashCtrlPath -Name DedicatedDumpFile -Value $DedicatedDumpFile
+        Log-Output "DedicatedDumpFile set to: $DedicatedDumpFile"
     }
 
 }
@@ -80,13 +104,57 @@ if ($DDFileLength -gt 0)
 # This is to clear the CrashDumpEnabled Key before kdbgctrl.exe sets it. This is helpful in scenarios where you want to 
 # use a DedicatedDump File but you do not wish to change the dump type.
 Set-ItemProperty -Path $CrashCtrlPath -Name CrashDumpEnabled -Value 0
-$kdbgctrl_return =   .\src\windows\common\tools\kdbgctrl.exe -sd $DumpType
+$kdbgctrl_return = .\src\windows\common\tools\kdbgctrl.exe -sd $DumpType
+
 if ($OneDump -eq "True")
 {
  # Restore orignal CrashDumpEnabled value. This is helpful when you might not want to leave a system configured for a 
  # complete dump because of the downtime involved in writing out the dump. Which is to say, change the dump configuration
  # for the next bugcheck only.
     Set-ItemProperty -Path $CrashCtrlPath -Name CrashDumpEnabled -Value $CrashDumpEnabledValue
+    Log-Output "OneDump mode: dump type will revert to $currentDumpTypeDesc after next bugcheck."
 }
-Log-Output $kdbgctrl_return
+
+# Parse kdbgctrl output - surface meaningful results, suppress internal debug traces
+$kdbgctrl_output = ($kdbgctrl_return | Out-String).Trim()
+
+if ($kdbgctrl_output -match "Successfully updated") 
+{
+    Log-Output "Successfully updated dump settings to '$DumpType' via kdbgctrl."
+}
+elseif ($kdbgctrl_output -match "Error|Failed|unable") 
+{
+    Log-Error "kdbgctrl reported an error while setting dump type to '$DumpType'."
+    Log-Error "kdbgctrl output: $kdbgctrl_output"
+    return $STATUS_ERROR
+}
+else 
+{
+    # Unexpected output - log it for diagnostics but note it may not indicate failure
+    Log-Warning "kdbgctrl returned unexpected output. Verifying configuration..."
+    Log-Debug "Raw kdbgctrl output: $kdbgctrl_output"
+}
+
+# Verify final configuration by reading back from registry
+$finalDumpEnabled = (Get-ItemProperty -Path $CrashCtrlPath).CrashDumpEnabled
+$finalDumpFile = (Get-ItemProperty -Path $CrashCtrlPath).DumpFile
+$finalDDFile = (Get-ItemProperty -Path $CrashCtrlPath -ErrorAction SilentlyContinue).DedicatedDumpFile
+
+$finalDumpTypeDesc = switch ($finalDumpEnabled) {
+    0 { "None (0)" }
+    1 { "Complete/Full (1)" }
+    2 { "Kernel (2)" }
+    3 { "Small/Mini (3)" }
+    7 { "Automatic (7)" }
+    default { "Unknown ($finalDumpEnabled)" }
+}
+
+Log-Output "Verified dump configuration:"
+Log-Output "  CrashDumpEnabled : $finalDumpTypeDesc"
+Log-Output "  DumpFile         : $finalDumpFile"
+if ($finalDDFile) 
+{
+    Log-Output "  DedicatedDumpFile: $finalDDFile"
+}
+
 return $STATUS_SUCCESS
